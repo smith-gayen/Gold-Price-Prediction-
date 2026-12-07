@@ -1,12 +1,16 @@
 """Gold Price Prediction Dashboard (Streamlit).
 
-Predicts the next-day gold close from daily OHLCV (open, high, low, close,
-volume) plus 1-day lags. Models forecast the next-day log-return, then the
+Shows the current (latest close) price and a tomorrow close forecast. Models
+forecast the next-day log-return from daily OHLCV plus 1-day lags, then the
 price is reconstructed as close * exp(predicted_return). This avoids the trend
 extrapolation failure that price-level targets cause for tree models.
 
-Dataset: isaaclopgu/gold-historical-data-daily-updated. A bundled copy lives
-under data/ for reliable deploys; falls back to KaggleHub or a sidebar upload.
+Two selectable, separately-modelled sources (different currencies/units):
+  - isaaclopgu/gold-historical-data-daily-updated  (USD/oz)
+  - nisargchodavadiya/daily-gold-price-20152021-time-series  (INR/10g)
+
+Bundled copies live under data/ for reliable deploys; falls back to KaggleHub
+or a sidebar upload.
 """
 
 from __future__ import annotations
@@ -24,8 +28,6 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-DATASET_HANDLE = "isaaclopgu/gold-historical-data-daily-updated"
-CSV_NAME = "Gold_Spot_historical_data.csv"
 DATA_DIR = Path(__file__).resolve().parent / "data"
 TEST_FRACTION = 0.20
 GOLD = "#d4af37"
@@ -33,11 +35,26 @@ GOLD_TOKENS = ("gold", "gld", "gdx", "record")
 MAX_DRIVER_SLIDERS = 6
 PLOT_TEMPLATE = "plotly_dark"
 DRIVER_LABELS = {
-    "Open": "Open price ($)",
-    "High": "High price ($)",
-    "Low": "Low price ($)",
-    "Close": "Close price ($)",
-    "Volume": "Volume (contracts)",
+    "Open": "Open price",
+    "High": "High price",
+    "Low": "Low price",
+    "Close": "Close price",
+    "Volume": "Volume",
+}
+
+SOURCES = {
+    "Gold spot — USD/oz (isaaclopgu)": {
+        "handle": "isaaclopgu/gold-historical-data-daily-updated",
+        "file": "Gold_Spot_historical_data.csv",
+        "symbol": "$",
+        "unit": "USD per troy ounce",
+    },
+    "Gold price — INR/10g (nisarg)": {
+        "handle": "nisargchodavadiya/daily-gold-price-20152021-time-series",
+        "file": "Gold_Price.csv",
+        "symbol": "₹",
+        "unit": "INR per 10 grams",
+    },
 }
 
 
@@ -70,9 +87,9 @@ st.markdown(
 # --------------------------------------------------------------------------- #
 # Data loading
 # --------------------------------------------------------------------------- #
-def _local_csv() -> Path | None:
-    candidates = [DATA_DIR / CSV_NAME, Path(__file__).resolve().parent / CSV_NAME]
-    candidates += list(Path(__file__).resolve().parent.rglob(CSV_NAME))
+def _local_csv(filename: str) -> Path | None:
+    candidates = [DATA_DIR / filename, Path(__file__).resolve().parent / filename]
+    candidates += list(Path(__file__).resolve().parent.rglob(filename))
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -80,23 +97,58 @@ def _local_csv() -> Path | None:
 
 
 @st.cache_data(show_spinner="Downloading dataset from Kaggle...")
-def _download_csv() -> str:
+def _download_csv(handle: str, filename: str) -> str:
     import kagglehub
 
-    dataset_path = kagglehub.dataset_download(DATASET_HANDLE)
-    matches = list(Path(dataset_path).rglob(CSV_NAME))
+    dataset_path = kagglehub.dataset_download(handle)
+    matches = list(Path(dataset_path).rglob(filename))
     if not matches:
-        raise FileNotFoundError(f"{CSV_NAME} not found in {dataset_path}")
+        raise FileNotFoundError(f"{filename} not found in {dataset_path}")
     return str(matches[0])
 
 
-def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
+def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
+    """Map varied dataset schemas onto a common Date/OHLCV layout."""
+    df = df.copy()
+    if "Close" not in df.columns and "Price" in df.columns:
+        df = df.rename(columns={"Price": "Close"})
+    return df
+
+
+def load_raw_data(uploaded, source_key: str) -> tuple[pd.DataFrame, str]:
     if uploaded is not None:
-        return pd.read_csv(uploaded), "uploaded file"
-    local = _local_csv()
+        return _normalize_schema(pd.read_csv(uploaded)), "uploaded file"
+    cfg = SOURCES[source_key]
+    local = _local_csv(cfg["file"])
     if local is not None:
-        return pd.read_csv(local), f"bundled ({local.name})"
-    return pd.read_csv(_download_csv()), "Kaggle Hub"
+        return _normalize_schema(pd.read_csv(local)), f"bundled ({local.name})"
+    return (
+        _normalize_schema(pd.read_csv(_download_csv(cfg["handle"], cfg["file"]))),
+        "Kaggle Hub",
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _default_source_index() -> int:
+    """Default to the bundled source with the most recent observation."""
+    keys = list(SOURCES)
+    latest: dict[str, pd.Timestamp] = {}
+    for key in keys:
+        path = _local_csv(SOURCES[key]["file"])
+        if path is None:
+            continue
+        try:
+            frame = pd.read_csv(path, usecols=lambda c: "date" in c.lower())
+            dcol = frame.columns[0]
+            parsed = pd.to_datetime(frame[dcol], errors="coerce", utc=True)
+            latest_date = parsed.max()
+            if pd.notna(latest_date):
+                latest[key] = latest_date
+        except Exception:  # noqa: BLE001
+            continue
+    if not latest:
+        return 0
+    return keys.index(max(latest, key=latest.get))
 
 
 # --------------------------------------------------------------------------- #
@@ -273,10 +325,28 @@ def _macro_driver_candidates(res: dict) -> list[str]:
 # Sidebar
 # --------------------------------------------------------------------------- #
 st.sidebar.title("Configuration")
-uploaded = st.sidebar.file_uploader(f"Upload {CSV_NAME} (optional)", type=["csv"])
+source_key = st.sidebar.radio(
+    "Data source",
+    list(SOURCES),
+    index=_default_source_index(),
+    help="Each source is a different market/currency and is modelled separately. "
+    "Defaults to the most recently updated bundled source.",
+)
+cfg = SOURCES[source_key]
+CURRENCY = cfg["symbol"]
+UNIT = cfg["unit"]
+MAE_COL = f"MAE ({CURRENCY})"
+RMSE_COL = f"RMSE ({CURRENCY})"
+
+
+def _money(x: float) -> str:
+    return f"{CURRENCY}{x:,.2f}"
+uploaded = st.sidebar.file_uploader(
+    f"Upload a CSV (optional) — replaces {cfg['file']}", type=["csv"]
+)
 
 try:
-    raw_df, source = load_raw_data(uploaded)
+    raw_df, source = load_raw_data(uploaded, source_key)
 except Exception as exc:  # noqa: BLE001
     st.error(
         "Could not load the dataset. Upload the CSV from the sidebar, or check "
@@ -318,6 +388,7 @@ selected_res = res["results"][selected]
 
 st.sidebar.divider()
 st.sidebar.caption(f"Data source: {source}")
+st.sidebar.caption(f"Units: {UNIT}")
 st.sidebar.caption(
     f"{res['n_rows']:,} rows · {res['n_features']} features · "
     f"best: {res['best_name']}"
@@ -344,24 +415,28 @@ skill = 1 - best_rmse / naive_rmse if naive_rmse else 0.0
 # --------------------------------------------------------------------------- #
 st.title("Gold Price Prediction")
 st.caption(
-    "Next-day gold close forecast from daily OHLCV (open, high, low, close, "
-    "volume). Models predict next-day returns, then reconstruct the price."
+    f"Current price and tomorrow's close forecast · {UNIT} · "
+    "models predict next-day returns, then reconstruct the price."
 )
 
 k1, k2, k3, k4 = st.columns(4)
 date_range = ""
 if res["date_min"] is not None:
     date_range = f"{res['date_min']:%b %Y} – {res['date_max']:%b %Y}"
-k1.metric("Last close", f"${last_close:,.2f}", help=date_range or None)
+k1.metric(
+    "Current price (last close)",
+    _money(last_close),
+    help=f"Most recent close. Data range: {date_range}" if date_range else None,
+)
 k2.metric(
-    f"Next-day forecast ({res['best_name']})",
-    f"${best_forecast:,.2f}",
-    f"{best_forecast - last_close:+,.2f} vs last close",
+    f"Tomorrow forecast ({res['best_name']})",
+    _money(best_forecast),
+    f"{best_forecast - last_close:+,.2f} vs today",
     help="Best model by test RMSE. Delta is the predicted change from the last close.",
 )
 k3.metric(
     "Typical error (MAE)",
-    f"±${best_mae:,.2f}",
+    f"±{_money(best_mae)}",
     help="Average absolute miss of the best model on the held-out test set. "
     "Treat the forecast as a range, not an exact price.",
 )
@@ -427,17 +502,17 @@ with tabs[0]:
         st.subheader("Latest forecast")
         st.metric(
             f"{res['best_name']} forecast",
-            f"${best_forecast:,.2f}",
-            f"{best_forecast - last_close:+,.2f} vs last close",
+            _money(best_forecast),
+            f"{best_forecast - last_close:+,.2f} vs today",
         )
         st.caption(
-            f"Typical error ±${best_mae:,.2f}. Per-model next-day calls below."
+            f"Typical error ±{_money(best_mae)}. Per-model tomorrow calls below."
         )
         st.dataframe(
             pd.DataFrame(
                 {
-                    "Model": [_friendly(m) for m in forecasts],
-                    "Forecast ($)": [f"{v:,.2f}" for v in forecasts.values()],
+                    "Model": list(forecasts),
+                    f"Forecast ({CURRENCY})": [_money(v) for v in forecasts.values()],
                 }
             ),
             hide_index=True,
@@ -508,13 +583,13 @@ with tabs[1]:
     s1, s2, s3 = st.columns(3)
     s1.metric(
         "Base forecast",
-        f"${base_pred:,.2f}",
-        f"last close ${last_close:,.2f}",
+        _money(base_pred),
+        f"today {_money(last_close)}",
         help="Selected model's forecast with the latest actual inputs.",
     )
     s2.metric(
         "Scenario forecast",
-        f"${scenario_pred:,.2f}",
+        _money(scenario_pred),
         f"{scenario_pred - base_pred:+,.2f} ({pct_change:+.2f}%) vs base",
         help="Forecast after applying your adjusted inputs.",
     )
@@ -548,8 +623,8 @@ with tabs[2]:
     rows = [
         {
             "Model": name,
-            "MAE ($)": r["MAE"],
-            "RMSE ($)": r["RMSE"],
+            MAE_COL: r["MAE"],
+            RMSE_COL: r["RMSE"],
             "Price R²": r["R2"],
             "Return R²": r["ret_r2"],
             "Dir. acc.": r["dir"],
@@ -559,8 +634,8 @@ with tabs[2]:
     rows.append(
         {
             "Model": "Naive (persistence)",
-            "MAE ($)": res["baseline"]["MAE"],
-            "RMSE ($)": res["baseline"]["RMSE"],
+            MAE_COL: res["baseline"]["MAE"],
+            RMSE_COL: res["baseline"]["RMSE"],
             "Price R²": res["baseline"]["R2"],
             "Return R²": None,
             "Dir. acc.": None,
@@ -568,11 +643,11 @@ with tabs[2]:
     )
     metrics_df = pd.DataFrame(rows)
     st.dataframe(
-        metrics_df.style.background_gradient(subset=["MAE ($)", "RMSE ($)"], cmap="YlOrRd")
+        metrics_df.style.background_gradient(subset=[MAE_COL, RMSE_COL], cmap="YlOrRd")
         .format(
             {
-                "MAE ($)": "{:,.2f}",
-                "RMSE ($)": "{:,.2f}",
+                MAE_COL: "{:,.2f}",
+                RMSE_COL: "{:,.2f}",
                 "Price R²": "{:.4f}",
                 "Return R²": "{:.5f}",
                 "Dir. acc.": "{:.1%}",
@@ -592,7 +667,7 @@ with tabs[2]:
     rmse_fig = px.bar(
         metrics_df,
         x="Model",
-        y="RMSE ($)",
+        y=RMSE_COL,
         color="Model",
         template=PLOT_TEMPLATE,
         title="RMSE by model (lower is better)",
