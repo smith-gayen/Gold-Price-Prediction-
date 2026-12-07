@@ -6,15 +6,11 @@ price is reconstructed as close * exp(predicted_return). This avoids the trend
 extrapolation failure that price-level targets cause for tree models.
 
 Primary data: live daily COMEX gold futures (GC=F, USD/oz) from Yahoo Finance,
-refreshed every 30 min. If the API is unreachable it falls back to the bundled
-nisargchodavadiya/daily-gold-price-20152021-time-series copy (INR per 10g) under
-data/. Display currency toggles between USD/oz (default) and INR/10g using a
-live USD→INR rate.
+refreshed every 30 min. An uploaded CSV can substitute for the live feed. Display
+currency toggles between USD/oz (default) and INR/10g using a live USD→INR rate.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -27,7 +23,6 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
 TEST_FRACTION = 0.20
 GOLD = "#d4af37"
 GOLD_TOKENS = ("gold", "gld", "gdx", "record")
@@ -41,17 +36,10 @@ DRIVER_LABELS = {
     "Volume": "Volume",
 }
 
-# Dataset is quoted in INR per 10 grams; 1 troy ounce = 31.1034768 grams.
+# Live data is USD per troy ounce; INR per 10 grams is derived for display.
 DATASET_GRAMS = 10.0
 TROY_OUNCE_GRAMS = 31.1034768
 FALLBACK_USD_INR = 88.0
-
-SOURCE = {
-    "handle": "nisargchodavadiya/daily-gold-price-20152021-time-series",
-    "file": "Gold_Price.csv",
-    "symbol": "₹",
-    "unit": "INR per 10 grams",
-}
 
 
 def _friendly(col: str) -> str:
@@ -83,28 +71,8 @@ st.markdown(
 # --------------------------------------------------------------------------- #
 # Data loading
 # --------------------------------------------------------------------------- #
-def _local_csv(filename: str) -> Path | None:
-    candidates = [DATA_DIR / filename, Path(__file__).resolve().parent / filename]
-    candidates += list(Path(__file__).resolve().parent.rglob(filename))
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
-
-
-@st.cache_data(show_spinner="Downloading dataset from Kaggle...")
-def _download_csv(handle: str, filename: str) -> str:
-    import kagglehub
-
-    dataset_path = kagglehub.dataset_download(handle)
-    matches = list(Path(dataset_path).rglob(filename))
-    if not matches:
-        raise FileNotFoundError(f"{filename} not found in {dataset_path}")
-    return str(matches[0])
-
-
 def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
-    """Map varied dataset schemas onto a common Date/OHLCV layout."""
+    """Map an uploaded CSV onto the canonical Date/OHLCV layout."""
     df = df.copy()
     if "Close" not in df.columns and "Price" in df.columns:
         df = df.rename(columns={"Price": "Close"})
@@ -181,20 +149,8 @@ def _fetch_live_gold(period: str = "5y") -> pd.DataFrame:
         .reset_index(drop=True)
     )
     if len(df) < 120:
-        raise ValueError(f"Only {len(df)} live rows returned; using bundled dataset")
+        raise ValueError(f"Only {len(df)} live rows returned")
     return df
-
-
-def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
-    if uploaded is not None:
-        return _normalize_schema(pd.read_csv(uploaded)), "uploaded file"
-    local = _local_csv(SOURCE["file"])
-    if local is not None:
-        return _normalize_schema(pd.read_csv(local)), f"bundled ({local.name})"
-    return (
-        _normalize_schema(pd.read_csv(_download_csv(SOURCE["handle"], SOURCE["file"]))),
-        "Kaggle Hub",
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -376,16 +332,16 @@ _currency = st.sidebar.radio(
     ["USD ($)", "INR (₹)"],
     index=0,
     help="Live data is quoted in USD per troy ounce; INR is derived using a live "
-    "USD→INR rate. The fallback dataset is quoted in INR per 10 g.",
+    "USD→INR rate.",
 )
 if _currency.startswith("USD"):
     CURRENCY = "$"
     UNIT = "USD per troy ounce"
-    display_unit = "usd_oz"
+    display_inr = False
 else:
     CURRENCY = "₹"
     UNIT = "INR per 10 grams"
-    display_unit = "inr_10g"
+    display_inr = True
 MAE_COL = f"MAE ({CURRENCY})"
 RMSE_COL = f"RMSE ({CURRENCY})"
 
@@ -397,52 +353,49 @@ def _money(x: float) -> str:
 _use_live = st.sidebar.checkbox(
     "Use live gold price (Yahoo Finance)",
     value=True,
-    help="Daily COMEX gold futures (GC=F, USD/oz), refreshed every 30 min. "
-    "Falls back to the bundled dataset if the API is unreachable.",
+    help="Daily COMEX gold futures (GC=F, USD/oz), refreshed every 30 min.",
 )
 uploaded = st.sidebar.file_uploader(
-    "Upload a CSV (optional) — replaces the dataset", type=["csv"]
+    "Upload a CSV instead (optional) — Date, Open, High, Low, Close, Volume in USD/oz",
+    type=["csv"],
 )
 
-live_error = None
-try:
-    if uploaded is not None:
-        raw_df, source = load_raw_data(uploaded)
-        base_unit = "inr_10g"
-    elif _use_live:
-        try:
-            raw_df = _fetch_live_gold()
-            source = "Live — Yahoo Finance (GC=F)"
-            base_unit = "usd_oz"
-        except Exception as exc:  # noqa: BLE001
-            live_error = exc
-            raw_df, source = load_raw_data(None)
-            source = f"{source} (live unavailable)"
-            base_unit = "inr_10g"
-    else:
-        raw_df, source = load_raw_data(None)
-        base_unit = "inr_10g"
-except Exception as exc:  # noqa: BLE001
-    st.error(
-        "Could not load gold data. Enable live data, upload a CSV from the "
-        f"sidebar, or check internet / Kaggle access.\n\nDetails: `{exc}`"
+raw_df = None
+source = None
+if uploaded is not None:
+    try:
+        raw_df = _normalize_schema(pd.read_csv(uploaded))
+        source = "Uploaded CSV"
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"Could not read the uploaded CSV: `{exc}`")
+        st.stop()
+elif _use_live:
+    try:
+        raw_df = _fetch_live_gold()
+        source = "Live — Yahoo Finance (GC=F)"
+    except Exception as exc:  # noqa: BLE001
+        st.error(
+            "Could not fetch live gold prices from Yahoo Finance. Retry, or upload "
+            f"a CSV from the sidebar.\n\nDetails: `{type(exc).__name__}: {exc}`"
+        )
+        if st.button("Retry fetching live data"):
+            st.rerun()
+        st.stop()
+else:
+    st.info(
+        "Live data is turned off. Upload a CSV (Date, Open, High, Low, Close, "
+        "Volume) from the sidebar, or enable live data."
     )
-    if st.button("Retry loading data"):
-        st.rerun()
     st.stop()
 
-# Convert loaded prices into the selected display currency/unit before modelling,
-# so every KPI, chart and download is consistent with the chosen currency.
-if base_unit == display_unit:
-    _usd_inr = None
-    _display_factor = 1.0
-else:
+# Convert USD/oz prices to INR/10g for display before modelling, so every KPI,
+# chart and download is consistent with the chosen currency.
+_usd_inr = None
+if display_inr:
     _usd_inr, _fx_source = _usd_inr_rate()
-    if display_unit == "usd_oz":
-        _display_factor = TROY_OUNCE_GRAMS / DATASET_GRAMS / _usd_inr
-    else:
-        _display_factor = _usd_inr * DATASET_GRAMS / TROY_OUNCE_GRAMS
-raw_df = _convert_prices(raw_df, _display_factor)
+    raw_df = _convert_prices(
+        raw_df, _usd_inr * DATASET_GRAMS / TROY_OUNCE_GRAMS
+    )
 
 if raw_df.empty:
     st.error("The dataset is empty. Upload a CSV with a 'Date' and 'Close' column.")
@@ -479,8 +432,6 @@ st.sidebar.caption(f"Data source: {source}")
 st.sidebar.caption(f"Units: {UNIT}")
 if _usd_inr is not None:
     st.sidebar.caption(f"FX: 1 USD = ₹{_usd_inr:,.2f} ({_fx_source})")
-if live_error is not None:
-    st.sidebar.caption(f"Live data unavailable ({type(live_error).__name__}); using bundled fallback.")
 st.sidebar.caption(
     f"{res['n_rows']:,} rows · {res['n_features']} features · "
     f"best: {res['best_name']}"
@@ -897,4 +848,4 @@ with tabs[4]:
     with st.expander("Column summary"):
         st.dataframe(clean_df.describe(include="all").transpose(), width="stretch")
 
-st.caption("Built with Streamlit · scikit-learn · Plotly · KaggleHub data")
+st.caption("Built with Streamlit · scikit-learn · Plotly · Yahoo Finance data")
