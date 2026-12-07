@@ -5,9 +5,11 @@ forecast the next-day log-return from daily OHLCV plus 1-day lags, then the
 price is reconstructed as close * exp(predicted_return). This avoids the trend
 extrapolation failure that price-level targets cause for tree models.
 
-Dataset: nisargchodavadiya/daily-gold-price-20152021-time-series (INR per 10g,
-updated through 2026). A bundled copy lives under data/ for reliable deploys;
-falls back to KaggleHub or a sidebar upload.
+Primary data: live daily COMEX gold futures (GC=F, USD/oz) from Yahoo Finance,
+refreshed every 30 min. If the API is unreachable it falls back to the bundled
+nisargchodavadiya/daily-gold-price-20152021-time-series copy (INR per 10g) under
+data/. Display currency toggles between USD/oz (default) and INR/10g using a
+live USD→INR rate.
 """
 
 from __future__ import annotations
@@ -139,6 +141,48 @@ def _convert_prices(df: pd.DataFrame, factor: float) -> pd.DataFrame:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce") * factor
     return out
+
+
+@st.cache_data(ttl=1_800, show_spinner="Fetching live gold prices from Yahoo Finance...")
+def _fetch_live_gold(period: str = "5y") -> pd.DataFrame:
+    """Daily COMEX gold futures (GC=F) OHLCV in USD per troy ounce via Yahoo."""
+    import json
+    import urllib.request
+
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/GC=F"
+        f"?range={period}&interval=1d"
+    )
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.load(response)
+
+    result = payload["chart"]["result"][0]
+    timestamps = result["timestamp"]
+    quote = result["indicators"]["quote"][0]
+    volume = quote.get("volume") or [0] * len(timestamps)
+
+    df = pd.DataFrame(
+        {
+            "Date": pd.to_datetime(timestamps, unit="s", utc=True)
+            .tz_convert(None)
+            .normalize(),
+            "Open": quote["open"],
+            "High": quote["high"],
+            "Low": quote["low"],
+            "Close": quote["close"],
+            "Volume": volume,
+        }
+    )
+    df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
+    df = (
+        df.dropna(subset=["Open", "High", "Low", "Close"])
+        .drop_duplicates(subset=["Date"])
+        .reset_index(drop=True)
+    )
+    if len(df) < 120:
+        raise ValueError(f"Only {len(df)} live rows returned; using bundled dataset")
+    return df
 
 
 def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
@@ -331,41 +375,74 @@ _currency = st.sidebar.radio(
     "Display currency",
     ["USD ($)", "INR (₹)"],
     index=0,
-    help="Dataset is quoted in INR per 10 g. USD values are converted to USD per "
-    "troy ounce using a live USD→INR exchange rate.",
+    help="Live data is quoted in USD per troy ounce; INR is derived using a live "
+    "USD→INR rate. The fallback dataset is quoted in INR per 10 g.",
 )
 if _currency.startswith("USD"):
-    _usd_inr, _fx_source = _usd_inr_rate()
-    DISPLAY_FACTOR = TROY_OUNCE_GRAMS / DATASET_GRAMS / _usd_inr
     CURRENCY = "$"
     UNIT = "USD per troy ounce"
+    display_unit = "usd_oz"
 else:
-    _usd_inr = None
-    DISPLAY_FACTOR = 1.0
     CURRENCY = "₹"
     UNIT = "INR per 10 grams"
+    display_unit = "inr_10g"
 MAE_COL = f"MAE ({CURRENCY})"
 RMSE_COL = f"RMSE ({CURRENCY})"
 
 
 def _money(x: float) -> str:
     return f"{CURRENCY}{x:,.2f}"
+
+
+_use_live = st.sidebar.checkbox(
+    "Use live gold price (Yahoo Finance)",
+    value=True,
+    help="Daily COMEX gold futures (GC=F, USD/oz), refreshed every 30 min. "
+    "Falls back to the bundled dataset if the API is unreachable.",
+)
 uploaded = st.sidebar.file_uploader(
-    f"Upload a CSV (optional) — replaces {SOURCE['file']}", type=["csv"]
+    "Upload a CSV (optional) — replaces the dataset", type=["csv"]
 )
 
+live_error = None
 try:
-    raw_df, source = load_raw_data(uploaded)
+    if uploaded is not None:
+        raw_df, source = load_raw_data(uploaded)
+        base_unit = "inr_10g"
+    elif _use_live:
+        try:
+            raw_df = _fetch_live_gold()
+            source = "Live — Yahoo Finance (GC=F)"
+            base_unit = "usd_oz"
+        except Exception as exc:  # noqa: BLE001
+            live_error = exc
+            raw_df, source = load_raw_data(None)
+            source = f"{source} (live unavailable)"
+            base_unit = "inr_10g"
+    else:
+        raw_df, source = load_raw_data(None)
+        base_unit = "inr_10g"
 except Exception as exc:  # noqa: BLE001
     st.error(
-        "Could not load the dataset. Upload the CSV from the sidebar, or check "
-        f"internet / Kaggle access.\n\nDetails: `{exc}`"
+        "Could not load gold data. Enable live data, upload a CSV from the "
+        f"sidebar, or check internet / Kaggle access.\n\nDetails: `{exc}`"
     )
     if st.button("Retry loading data"):
         st.rerun()
     st.stop()
 
-raw_df = _convert_prices(raw_df, DISPLAY_FACTOR)
+# Convert loaded prices into the selected display currency/unit before modelling,
+# so every KPI, chart and download is consistent with the chosen currency.
+if base_unit == display_unit:
+    _usd_inr = None
+    _display_factor = 1.0
+else:
+    _usd_inr, _fx_source = _usd_inr_rate()
+    if display_unit == "usd_oz":
+        _display_factor = TROY_OUNCE_GRAMS / DATASET_GRAMS / _usd_inr
+    else:
+        _display_factor = _usd_inr * DATASET_GRAMS / TROY_OUNCE_GRAMS
+raw_df = _convert_prices(raw_df, _display_factor)
 
 if raw_df.empty:
     st.error("The dataset is empty. Upload a CSV with a 'Date' and 'Close' column.")
@@ -402,6 +479,8 @@ st.sidebar.caption(f"Data source: {source}")
 st.sidebar.caption(f"Units: {UNIT}")
 if _usd_inr is not None:
     st.sidebar.caption(f"FX: 1 USD = ₹{_usd_inr:,.2f} ({_fx_source})")
+if live_error is not None:
+    st.sidebar.caption(f"Live data unavailable ({type(live_error).__name__}); using bundled fallback.")
 st.sidebar.caption(
     f"{res['n_rows']:,} rows · {res['n_features']} features · "
     f"best: {res['best_name']}"
