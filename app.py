@@ -1,14 +1,22 @@
 """Gold Price Prediction Dashboard (Streamlit).
 
-Predicts next-day gold close using same-day macro/market features plus their
-1-day lags. Data source: kavyadhyani/gold-price-drivers-daily-macro-data.
+Predicts the next-day gold close from daily OHLCV (open, high, low, close,
+volume) plus 1-day lags. Models forecast the next-day log-return, then the
+price is reconstructed as close * exp(predicted_return). This avoids the trend
+extrapolation failure that price-level targets cause for tree models.
+
+Dataset: isaaclopgu/gold-historical-data-daily-updated. A bundled copy lives
+under data/ for reliable deploys; falls back to KaggleHub or a sidebar upload.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import Ridge
@@ -16,14 +24,46 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-DATASET_HANDLE = "kavyadhyani/gold-price-drivers-daily-macro-data"
-CSV_NAME = "gold_drivers_daily.csv"
+DATASET_HANDLE = "isaaclopgu/gold-historical-data-daily-updated"
+CSV_NAME = "Gold_Spot_historical_data.csv"
+DATA_DIR = Path(__file__).resolve().parent / "data"
 TEST_FRACTION = 0.20
+GOLD = "#d4af37"
+GOLD_TOKENS = ("gold", "gld", "gdx", "record")
+MAX_DRIVER_SLIDERS = 6
+PLOT_TEMPLATE = "plotly_dark"
+DRIVER_LABELS = {
+    "Open": "Open price ($)",
+    "High": "High price ($)",
+    "Low": "Low price ($)",
+    "Close": "Close price ($)",
+    "Volume": "Volume (contracts)",
+}
+
+
+def _friendly(col: str) -> str:
+    return DRIVER_LABELS.get(col, col.replace("_", " ").title())
+
 
 st.set_page_config(
     page_title="Gold Price Prediction Dashboard",
-    page_icon="🏆",
+    page_icon="📈",
     layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 2rem; padding-bottom: 3rem; }
+    div[data-testid="stMetric"] {
+        border-left: 3px solid #d4af37;
+        padding: 6px 0 6px 14px;
+    }
+    div[data-testid="stMetricLabel"] { color: #b7bdc9; }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -31,9 +71,9 @@ st.set_page_config(
 # Data loading
 # --------------------------------------------------------------------------- #
 def _local_csv() -> Path | None:
-    """Return a local copy of the dataset if one exists next to app.py."""
-    here = Path(__file__).resolve().parent
-    for candidate in [here / CSV_NAME, *here.rglob(CSV_NAME)]:
+    candidates = [DATA_DIR / CSV_NAME, Path(__file__).resolve().parent / CSV_NAME]
+    candidates += list(Path(__file__).resolve().parent.rglob(CSV_NAME))
+    for candidate in candidates:
         if candidate.exists():
             return candidate
     return None
@@ -55,79 +95,119 @@ def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
         return pd.read_csv(uploaded), "uploaded file"
     local = _local_csv()
     if local is not None:
-        return pd.read_csv(local), str(local)
+        return pd.read_csv(local), f"bundled ({local.name})"
     return pd.read_csv(_download_csv()), "Kaggle Hub"
 
 
 # --------------------------------------------------------------------------- #
-# Cleaning, feature engineering and training (cached)
+# Cleaning, feature engineering and training (cached per feature-set mode)
 # --------------------------------------------------------------------------- #
-@st.cache_resource(show_spinner="Cleaning data, engineering features and training models...")
+def _is_gold_derived(col: str) -> bool:
+    return any(token in col.lower() for token in GOLD_TOKENS)
+
+
+def _price_metrics(
+    actual_price: np.ndarray,
+    pred_price: np.ndarray,
+    actual_ret: np.ndarray | None = None,
+    pred_ret: np.ndarray | None = None,
+) -> dict:
+    metrics = {
+        "MAE": float(mean_absolute_error(actual_price, pred_price)),
+        "RMSE": float(np.sqrt(mean_squared_error(actual_price, pred_price))),
+        "R2": float(r2_score(actual_price, pred_price)),
+        "dir": None,
+        "ret_r2": None,
+    }
+    if actual_ret is not None and pred_ret is not None:
+        metrics["dir"] = float(np.mean(np.sign(pred_ret) == np.sign(actual_ret)))
+        metrics["ret_r2"] = float(r2_score(actual_ret, pred_ret))
+    return metrics
+
+
+@st.cache_resource(show_spinner="Training models — first run takes ~30s...")
 def build_pipeline(df: pd.DataFrame) -> dict:
     df = df.copy()
 
     date_col = next((c for c in df.columns if "date" in c.lower()), None)
     if date_col:
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        parsed = pd.to_datetime(df[date_col], errors="coerce", utc=True)
+        df[date_col] = parsed.dt.tz_localize(None)
         df = df.sort_values(date_col).reset_index(drop=True)
 
     df = df.drop_duplicates().ffill().dropna().reset_index(drop=True)
 
-    target_col = next(
-        (c for c in df.columns if "gold" in c.lower() and "close" in c.lower()),
-        None,
-    )
+    target_col = next((c for c in df.columns if c.lower() == "close"), None)
+    if target_col is None:
+        target_col = next(
+            (c for c in df.columns if "gold" in c.lower() and "close" in c.lower()),
+            None,
+        )
     if target_col is None:
         target_col = next(c for c in df.columns if "gold" in c.lower())
 
-    feature_cols = [
-        c for c in df.select_dtypes(include=[np.number]).columns if c != target_col
-    ]
+    numeric = list(df.select_dtypes(include=[np.number]).columns)
+    feature_cols = [c for c in numeric if c != target_col]
 
     model_df = df.copy()
-    model_df["target_next_close"] = model_df[target_col].shift(-1)
+    model_df["next_close"] = model_df[target_col].shift(-1)
+    model_df["next_logret"] = np.log(model_df["next_close"] / model_df[target_col])
     for c in feature_cols:
         model_df[f"{c}_lag1"] = model_df[c].shift(1)
     model_df = model_df.dropna().reset_index(drop=True)
 
     all_feature_cols = feature_cols + [f"{c}_lag1" for c in feature_cols]
     X = model_df[all_feature_cols].astype(float)
-    y = model_df["target_next_close"].astype(float)
+    y_ret = model_df["next_logret"].astype(float)
 
     split_idx = int(len(X) * (1 - TEST_FRACTION))
     X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
-    y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
+    y_ret_train, y_ret_test = y_ret.iloc[:split_idx], y_ret.iloc[split_idx:]
+
+    today_close_test = model_df[target_col].iloc[split_idx:].to_numpy(dtype=float)
+    actual_price_test = model_df["next_close"].iloc[split_idx:].to_numpy(dtype=float)
+    actual_ret_test = y_ret_test.to_numpy(dtype=float)
 
     models = {
         "Ridge (scaled)": Pipeline(
             [("scaler", StandardScaler()), ("ridge", Ridge(alpha=1.0, random_state=42))]
         ),
         "RandomForest": RandomForestRegressor(
-            n_estimators=400, max_depth=8, min_samples_leaf=5, n_jobs=-1, random_state=42
+            n_estimators=300, max_depth=8, min_samples_leaf=5, n_jobs=-1, random_state=42
         ),
         "GradientBoosting": GradientBoostingRegressor(
-            n_estimators=400, learning_rate=0.03, max_depth=3, random_state=42
+            n_estimators=300, learning_rate=0.05, max_depth=3, random_state=42
         ),
     }
 
-    results = {}
+    results: dict[str, dict] = {}
     for name, model in models.items():
-        model.fit(X_train, y_train)
-        preds = model.predict(X_test)
+        model.fit(X_train, y_ret_train)
+        pred_ret = model.predict(X_test)
+        pred_price = today_close_test * np.exp(pred_ret)
         results[name] = {
             "model": model,
-            "preds": preds,
-            "MAE": mean_absolute_error(y_test, preds),
-            "RMSE": float(np.sqrt(mean_squared_error(y_test, preds))),
-            "R2": r2_score(y_test, preds),
+            "pred_ret": np.asarray(pred_ret),
+            "preds": pred_price,
+            **_price_metrics(actual_price_test, pred_price, actual_ret_test, pred_ret),
         }
 
-    best_name = min(results, key=lambda k: results[k]["RMSE"])
-    best_model = results[best_name]["model"]
+    baseline = {
+        "preds": today_close_test,
+        **_price_metrics(actual_price_test, today_close_test),
+    }
 
-    test_dates = None
-    if date_col:
-        test_dates = model_df[date_col].iloc[split_idx:].reset_index(drop=True)
+    best_name = min(results, key=lambda k: results[k]["RMSE"])
+    gb_model = results["GradientBoosting"]["model"]
+    importance = pd.Series(
+        gb_model.feature_importances_, index=all_feature_cols
+    ).sort_values(ascending=False)
+
+    test_dates = (
+        model_df[date_col].iloc[split_idx:].reset_index(drop=True)
+        if date_col
+        else None
+    )
 
     return {
         "clean_df": df,
@@ -137,184 +217,517 @@ def build_pipeline(df: pd.DataFrame) -> dict:
         "target_col": target_col,
         "date_col": date_col,
         "split_idx": split_idx,
-        "y_test": y_test.reset_index(drop=True),
+        "actual_price_test": actual_price_test,
         "test_dates": test_dates,
         "results": results,
+        "baseline": baseline,
         "best_name": best_name,
-        "best_model": best_model,
+        "importance": importance,
         "n_rows": len(df),
         "n_features": len(all_feature_cols),
+        "date_min": df[date_col].min() if date_col else None,
+        "date_max": df[date_col].max() if date_col else None,
     }
 
 
-def predict_next_close(df: pd.DataFrame, feature_cols: list[str], model) -> float | None:
-    if len(df) < 2:
-        return None
+def _feature_row(
+    df: pd.DataFrame,
+    feature_cols: list[str],
+    overrides: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Build a single model-ready feature row from the latest observation."""
     last, prev = df.iloc[-1], df.iloc[-2]
     row = {c: float(last[c]) for c in feature_cols}
+    if overrides:
+        row.update({k: float(v) for k, v in overrides.items() if k in row})
     row.update({f"{c}_lag1": float(prev[c]) for c in feature_cols})
     order = feature_cols + [f"{c}_lag1" for c in feature_cols]
-    X_new = pd.DataFrame([row], columns=order).astype(float)
-    return float(model.predict(X_new)[0])
+    return pd.DataFrame([row], columns=order).astype(float)
+
+
+def _forecast_prices(models: dict, X_row: pd.DataFrame, last_close: float) -> dict[str, float]:
+    """Per-model next-day price forecast (return -> price)."""
+    return {
+        name: float(last_close * np.exp(res["model"].predict(X_row)[0]))
+        for name, res in models.items()
+    }
+
+
+def _macro_driver_candidates(res: dict) -> list[str]:
+    """Top non-gold, non-lag features by tree importance (what-if sliders)."""
+    imp = res["importance"]
+    feature_set = set(res["feature_cols"])
+    picks = []
+    for name in imp.index:
+        if name.endswith("_lag1") or name not in feature_set:
+            continue
+        if _is_gold_derived(name):
+            continue
+        picks.append(name)
+        if len(picks) >= MAX_DRIVER_SLIDERS:
+            break
+    return picks
 
 
 # --------------------------------------------------------------------------- #
 # Sidebar
 # --------------------------------------------------------------------------- #
 st.sidebar.title("Configuration")
-uploaded = st.sidebar.file_uploader(
-    f"Upload {CSV_NAME} (optional)", type=["csv"]
-)
+uploaded = st.sidebar.file_uploader(f"Upload {CSV_NAME} (optional)", type=["csv"])
 
 try:
     raw_df, source = load_raw_data(uploaded)
 except Exception as exc:  # noqa: BLE001
     st.error(
-        "Could not load the dataset. Upload the CSV from the sidebar, or make "
-        f"sure internet/Kaggle access is available.\n\nDetails: `{exc}`"
+        "Could not load the dataset. Upload the CSV from the sidebar, or check "
+        f"internet / Kaggle access.\n\nDetails: `{exc}`"
     )
+    if st.button("Retry loading data"):
+        st.rerun()
     st.stop()
 
 if raw_df.empty:
-    st.error("The dataset is empty.")
+    st.error("The dataset is empty. Upload a CSV with a 'Date' and 'Close' column.")
+    if st.button("Retry loading data"):
+        st.rerun()
     st.stop()
 
 try:
     res = build_pipeline(raw_df)
 except Exception as exc:  # noqa: BLE001
     st.error(f"Failed to build the model pipeline: `{exc}`")
+    if st.button("Retry"):
+        st.rerun()
+    st.stop()
+
+if res["n_rows"] < 60:
+    st.error(
+        f"Only {res['n_rows']} usable rows after cleaning — at least 60 are "
+        "needed to train and evaluate a model. Check the date and close columns."
+    )
     st.stop()
 
 model_names = list(res["results"].keys())
 selected = st.sidebar.selectbox(
-    "Model", model_names, index=model_names.index(res["best_name"])
+    "Model",
+    model_names,
+    index=model_names.index(res["best_name"]),
+    help="Best model by test RMSE is selected by default.",
 )
 selected_res = res["results"][selected]
 
+st.sidebar.divider()
 st.sidebar.caption(f"Data source: {source}")
-st.sidebar.metric(
-    "Best model by RMSE", res["best_name"], f"RMSE {res['results'][res['best_name']]['RMSE']:,.2f}"
+st.sidebar.caption(
+    f"{res['n_rows']:,} rows · {res['n_features']} features · "
+    f"best: {res['best_name']}"
 )
 
-
-# --------------------------------------------------------------------------- #
-# Header
-# --------------------------------------------------------------------------- #
-st.title("🏆 Gold Price Prediction & Macro Drivers Dashboard")
-st.write(
-    "Predicting the next-day gold close using same-day macro/market features "
-    "plus their 1-day lags (no lookahead bias)."
-)
-
-split_idx = res["split_idx"]
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Rows (clean)", f"{res['n_rows']:,}")
-c2.metric("Features", f"{res['n_features']}")
-c3.metric("Train / Test", f"{split_idx:,} / {len(res['y_test']):,}")
-c4.metric("Target", res["target_col"])
-
-st.subheader("Model Performance")
-metrics_df = pd.DataFrame(
-    {
-        "Model": list(res["results"]),
-        "MAE ($)": [r["MAE"] for r in res["results"].values()],
-        "RMSE ($)": [r["RMSE"] for r in res["results"].values()],
-        "R² Score": [r["R2"] for r in res["results"].values()],
-    }
-)
-st.dataframe(
-    metrics_df.style.background_gradient(
-        subset=["MAE ($)", "RMSE ($)"], cmap="YlOrRd"
-    ).format({"MAE ($)": "{:,.2f}", "RMSE ($)": "{:,.2f}", "R² Score": "{:.4f}"}),
-    hide_index=True,
-)
-
-# --------------------------------------------------------------------------- #
-# Next-day prediction
-# --------------------------------------------------------------------------- #
-st.subheader("Next-Day Prediction")
 clean_df = res["clean_df"]
-last_close = float(clean_df[res["target_col"]].iloc[-1])
+feature_cols = res["feature_cols"]
+target_col = res["target_col"]
+last_close = float(clean_df[target_col].iloc[-1])
 last_date = clean_df[res["date_col"]].iloc[-1] if res["date_col"] else None
-pred_value = predict_next_close(clean_df, res["feature_cols"], selected_res["model"])
 
-p1, p2, p3 = st.columns(3)
-last_date_str = str(pd.Timestamp(last_date).date()) if last_date is not None else "n/a"
-p1.markdown(f"**Last observation**  \n#### {last_date_str}")
-p2.metric("Last known close", f"${last_close:,.2f}")
-if pred_value is not None:
-    p3.metric(
-        "Predicted next close", f"${pred_value:,.2f}", f"{pred_value - last_close:+,.2f}"
+X_latest = _feature_row(clean_df, feature_cols)
+forecasts = _forecast_prices(res["results"], X_latest, last_close)
+best_forecast = forecasts[res["best_name"]]
+best_res = res["results"][res["best_name"]]
+best_rmse = best_res["RMSE"]
+best_mae = best_res["MAE"]
+naive_rmse = res["baseline"]["RMSE"]
+skill = 1 - best_rmse / naive_rmse if naive_rmse else 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Header + KPI row
+# --------------------------------------------------------------------------- #
+st.title("Gold Price Prediction")
+st.caption(
+    "Next-day gold close forecast from daily OHLCV (open, high, low, close, "
+    "volume). Models predict next-day returns, then reconstruct the price."
+)
+
+k1, k2, k3, k4 = st.columns(4)
+date_range = ""
+if res["date_min"] is not None:
+    date_range = f"{res['date_min']:%b %Y} – {res['date_max']:%b %Y}"
+k1.metric("Last close", f"${last_close:,.2f}", help=date_range or None)
+k2.metric(
+    f"Next-day forecast ({res['best_name']})",
+    f"${best_forecast:,.2f}",
+    f"{best_forecast - last_close:+,.2f} vs last close",
+    help="Best model by test RMSE. Delta is the predicted change from the last close.",
+)
+k3.metric(
+    "Typical error (MAE)",
+    f"±${best_mae:,.2f}",
+    help="Average absolute miss of the best model on the held-out test set. "
+    "Treat the forecast as a range, not an exact price.",
+)
+k4.metric(
+    "vs simple baseline",
+    f"{skill * 100:+.1f}%",
+    help="RMSE improvement over persistence (predict tomorrow = today). "
+    "Near 0% means the model barely beats simply carrying today's price forward.",
+)
+
+if abs(skill) < 0.05:
+    st.warning(
+        "This model performs close to a naive persistence baseline. Daily gold "
+        "returns are extremely hard to predict — use the forecast as a "
+        "reference range, not a precise target."
     )
 
-# --------------------------------------------------------------------------- #
-# Charts
-# --------------------------------------------------------------------------- #
-st.subheader("Actual vs. Predicted (Test Set)")
-fig, ax = plt.subplots(figsize=(12, 4.5))
-x_axis = res["test_dates"] if res["test_dates"] is not None else np.arange(len(res["y_test"]))
-ax.plot(x_axis, res["y_test"].values, label="Actual next-day close", color="black", lw=1.5)
-ax.plot(x_axis, selected_res["preds"], label=f"Predicted ({selected})", color="tab:orange", lw=1.2)
-ax.set_title(f"Gold Next-Day Close: Actual vs Predicted ({selected})")
-ax.set_xlabel("Date" if res["test_dates"] is not None else "Test-set index")
-ax.set_ylabel("Gold close price")
-ax.legend()
-ax.grid(alpha=0.3)
-fig.tight_layout()
-st.pyplot(fig)
-plt.close(fig)
+tabs = st.tabs(["Overview", "Forecast Lab", "Models", "Drivers", "Data"])
 
-col_left, col_right = st.columns(2)
-
-with col_left:
-    st.subheader("Feature Importance (GradientBoosting)")
-    try:
-        gb_model = res["results"]["GradientBoosting"]["model"]
-        importances = pd.Series(
-            gb_model.feature_importances_, index=res["all_feature_cols"]
-        ).sort_values(ascending=False).head(15)
-        fig_imp, ax_imp = plt.subplots(figsize=(7, 5))
-        ax_imp.barh(importances.index[::-1], importances.values[::-1], color="tab:green")
-        ax_imp.set_xlabel("Relative importance")
-        ax_imp.grid(alpha=0.3, axis="x")
-        fig_imp.tight_layout()
-        st.pyplot(fig_imp)
-        plt.close(fig_imp)
-    except Exception as exc:  # noqa: BLE001
-        st.info(f"Feature importance unavailable: {exc}")
-
-with col_right:
-    st.subheader(f"Residuals vs. Predicted ({selected})")
-    residuals = res["y_test"].values - selected_res["preds"]
-    fig_res, ax_res = plt.subplots(figsize=(7, 5))
-    ax_res.scatter(selected_res["preds"], residuals, s=12, alpha=0.6)
-    ax_res.axhline(0, color="red", linestyle="--")
-    ax_res.set_xlabel("Predicted close")
-    ax_res.set_ylabel("Residual (actual − predicted)")
-    ax_res.grid(alpha=0.3)
-    fig_res.tight_layout()
-    st.pyplot(fig_res)
-    plt.close(fig_res)
-
-with st.expander("Preview cleaned dataset"):
-    st.dataframe(clean_df.tail(50))
 
 # --------------------------------------------------------------------------- #
-# Download test predictions
+# Overview
 # --------------------------------------------------------------------------- #
-pred_export = pd.DataFrame(
-    {
-        "target_next_close": res["y_test"].values,
-        "predicted": selected_res["preds"],
-    }
-)
-if res["test_dates"] is not None:
-    pred_export.insert(0, "date", res["test_dates"].values)
-st.download_button(
-    "Download test-set predictions (CSV)",
-    pred_export.to_csv(index=False).encode("utf-8"),
-    file_name="gold_test_predictions.csv",
-    mime="text/csv",
-)
+with tabs[0]:
+    left, right = st.columns([2, 1])
 
-st.caption("Built with Streamlit · scikit-learn · KaggleHub")
+    with left:
+        st.subheader("Gold price history")
+        hist = clean_df[[res["date_col"], target_col]].dropna()
+        fig = go.Figure()
+        fig.add_trace(
+            go.Scatter(
+                x=hist[res["date_col"]],
+                y=hist[target_col],
+                name="Gold close",
+                line=dict(color=GOLD, width=1.6),
+            )
+        )
+        for window in (50, 200):
+            ma_col = f"gold_ma_{window}"
+            if ma_col in clean_df.columns:
+                ma_values = clean_df[ma_col]
+            else:
+                ma_values = clean_df[target_col].rolling(window).mean()
+            fig.add_trace(
+                go.Scatter(
+                    x=clean_df[res["date_col"]],
+                    y=ma_values,
+                    name=f"MA {window}",
+                    line=dict(width=1),
+                )
+            )
+        fig.update_layout(
+            template=PLOT_TEMPLATE,
+            height=420,
+            margin=dict(l=10, r=10, t=10, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.0),
+            xaxis=dict(rangeslider=dict(visible=True)),
+        )
+        st.plotly_chart(fig)
+
+    with right:
+        st.subheader("Latest forecast")
+        st.metric(
+            f"{res['best_name']} forecast",
+            f"${best_forecast:,.2f}",
+            f"{best_forecast - last_close:+,.2f} vs last close",
+        )
+        st.caption(
+            f"Typical error ±${best_mae:,.2f}. Per-model next-day calls below."
+        )
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Model": [_friendly(m) for m in forecasts],
+                    "Forecast ($)": [f"{v:,.2f}" for v in forecasts.values()],
+                }
+            ),
+            hide_index=True,
+        )
+        if last_date is not None:
+            st.caption(f"Based on data through {pd.Timestamp(last_date):%Y-%m-%d}")
+
+        st.subheader("Dataset")
+        d1, d2 = st.columns(2)
+        d1.metric("Rows", f"{res['n_rows']:,}")
+        d2.metric("Features", f"{res['n_features']}")
+        st.caption(
+            "Target: next-day gold log-return (price reconstructed). Features: "
+            "same-day OHLCV plus 1-day lags."
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Forecast Lab (what-if)
+# --------------------------------------------------------------------------- #
+with tabs[1]:
+    st.subheader("What-if forecast lab")
+    st.caption(
+        "Move today's inputs to see how the selected model's next-day forecast "
+        "changes. Yesterday's values stay fixed as the 1-day lag."
+    )
+    drivers = _macro_driver_candidates(res)
+    overrides: dict[str, float] = {}
+
+    if drivers:
+        reset_col, note_col = st.columns([1, 3])
+        with reset_col:
+            if st.button("Reset to latest", width="stretch"):
+                for c in drivers:
+                    st.session_state[f"scenario_{c}"] = float(clean_df[c].iloc[-1])
+                st.rerun()
+        with note_col:
+            st.caption("Defaults show the most recent actual values.")
+
+        cols = st.columns(2)
+        for i, col in enumerate(drivers):
+            series = clean_df[col].dropna()
+            lo, hi = float(series.min()), float(series.max())
+            last_val = float(clean_df[col].iloc[-1])
+            if hi <= lo:
+                continue
+            last_val = min(max(last_val, lo), hi)
+            step = max((hi - lo) / 200.0, 1e-6)
+            fmt = "%.0f" if hi >= 1000 else ("%.2f" if hi >= 10 else "%.4f")
+            with cols[i % 2]:
+                overrides[col] = st.slider(
+                    _friendly(col),
+                    min_value=lo,
+                    max_value=hi,
+                    value=last_val,
+                    step=step,
+                    format=fmt,
+                    key=f"scenario_{col}",
+                    help=f"Latest actual: {clean_df[col].iloc[-1]:,.2f}",
+                )
+
+    X_scenario = _feature_row(clean_df, feature_cols, overrides)
+    base_pred = forecasts[selected]
+    scenario_ret = float(res["results"][selected]["model"].predict(X_scenario)[0])
+    scenario_pred = float(last_close * np.exp(scenario_ret))
+    pct_change = (scenario_pred - base_pred) / base_pred * 100 if base_pred else 0.0
+
+    s1, s2, s3 = st.columns(3)
+    s1.metric(
+        "Base forecast",
+        f"${base_pred:,.2f}",
+        f"last close ${last_close:,.2f}",
+        help="Selected model's forecast with the latest actual inputs.",
+    )
+    s2.metric(
+        "Scenario forecast",
+        f"${scenario_pred:,.2f}",
+        f"{scenario_pred - base_pred:+,.2f} ({pct_change:+.2f}%) vs base",
+        help="Forecast after applying your adjusted inputs.",
+    )
+    s3.metric("Model", selected, help="Change the model in the sidebar.")
+
+    if overrides:
+        st.write("**Scenario inputs vs latest actuals**")
+        comp = pd.DataFrame(
+            {
+                "Input": [_friendly(c) for c in overrides],
+                "Latest actual": [float(clean_df[c].iloc[-1]) for c in overrides],
+                "Scenario": list(overrides.values()),
+            }
+        )
+        comp["Δ"] = comp["Scenario"] - comp["Latest actual"]
+        st.dataframe(
+            comp.style.format(
+                {"Latest actual": "{:,.2f}", "Scenario": "{:,.2f}", "Δ": "{:+,.2f}"}
+            ),
+            hide_index=True,
+        )
+    else:
+        st.info("No adjustable inputs available for this feature set.")
+
+
+# --------------------------------------------------------------------------- #
+# Models
+# --------------------------------------------------------------------------- #
+with tabs[2]:
+    st.subheader("Model performance (chronological 80/20 split)")
+    rows = [
+        {
+            "Model": name,
+            "MAE ($)": r["MAE"],
+            "RMSE ($)": r["RMSE"],
+            "Price R²": r["R2"],
+            "Return R²": r["ret_r2"],
+            "Dir. acc.": r["dir"],
+        }
+        for name, r in res["results"].items()
+    ]
+    rows.append(
+        {
+            "Model": "Naive (persistence)",
+            "MAE ($)": res["baseline"]["MAE"],
+            "RMSE ($)": res["baseline"]["RMSE"],
+            "Price R²": res["baseline"]["R2"],
+            "Return R²": None,
+            "Dir. acc.": None,
+        }
+    )
+    metrics_df = pd.DataFrame(rows)
+    st.dataframe(
+        metrics_df.style.background_gradient(subset=["MAE ($)", "RMSE ($)"], cmap="YlOrRd")
+        .format(
+            {
+                "MAE ($)": "{:,.2f}",
+                "RMSE ($)": "{:,.2f}",
+                "Price R²": "{:.4f}",
+                "Return R²": "{:.5f}",
+                "Dir. acc.": "{:.1%}",
+            },
+            na_rep="—",
+        ),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(
+        "Price R² is inflated by persistence (tomorrow ≈ today), so compare each "
+        "model to the naive row. Return R² and direction accuracy show genuine "
+        "skill; daily returns are hard to predict. "
+        f"Best model vs naive: {skill * 100:+.1f}% RMSE."
+    )
+
+    rmse_fig = px.bar(
+        metrics_df,
+        x="Model",
+        y="RMSE ($)",
+        color="Model",
+        template=PLOT_TEMPLATE,
+        title="RMSE by model (lower is better)",
+    )
+    rmse_fig.update_layout(showlegend=False, height=320, margin=dict(l=10, r=10, t=50, b=10))
+    st.plotly_chart(rmse_fig)
+
+    st.subheader(f"Actual vs predicted — {selected}")
+    x_axis = res["test_dates"] if res["test_dates"] is not None else np.arange(
+        len(res["actual_price_test"])
+    )
+    avp = go.Figure()
+    avp.add_trace(
+        go.Scatter(
+            x=x_axis,
+            y=res["actual_price_test"],
+            name="Actual next close",
+            line=dict(color="#e6e6e6", width=1.5),
+        )
+    )
+    avp.add_trace(
+        go.Scatter(
+            x=x_axis,
+            y=selected_res["preds"],
+            name=f"Predicted ({selected})",
+            line=dict(color=GOLD, width=1.3),
+        )
+    )
+    avp.update_layout(
+        template=PLOT_TEMPLATE,
+        height=420,
+        margin=dict(l=10, r=10, t=10, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.0),
+    )
+    st.plotly_chart(avp)
+
+    r1, r2 = st.columns(2)
+    residuals = res["actual_price_test"] - selected_res["preds"]
+    with r1:
+        resid_fig = px.scatter(
+            x=selected_res["preds"],
+            y=residuals,
+            template=PLOT_TEMPLATE,
+            labels={"x": "Predicted close", "y": "Residual"},
+            title="Residuals vs predicted",
+            opacity=0.55,
+        )
+        resid_fig.add_hline(y=0, line_dash="dash", line_color="red")
+        resid_fig.update_layout(height=340, margin=dict(l=10, r=10, t=50, b=10))
+        st.plotly_chart(resid_fig)
+    with r2:
+        hist_fig = px.histogram(
+            x=residuals,
+            nbins=40,
+            template=PLOT_TEMPLATE,
+            title="Residual distribution",
+            labels={"x": "Residual", "count": "Count"},
+        )
+        hist_fig.update_layout(height=340, margin=dict(l=10, r=10, t=50, b=10), showlegend=False)
+        st.plotly_chart(hist_fig)
+
+
+# --------------------------------------------------------------------------- #
+# Drivers
+# --------------------------------------------------------------------------- #
+with tabs[3]:
+    st.subheader("Top feature importances (Gradient Boosting)")
+    top_imp = res["importance"].head(15).sort_values()
+    imp_fig = go.Figure(
+        go.Bar(x=top_imp.values, y=top_imp.index, orientation="h", marker_color=GOLD)
+    )
+    imp_fig.update_layout(
+        template=PLOT_TEMPLATE,
+        height=460,
+        margin=dict(l=10, r=10, t=10, b=10),
+        xaxis_title="Relative importance",
+    )
+    st.plotly_chart(imp_fig)
+
+    st.subheader("Correlation with next-day log-return")
+    macro_cols = [c for c in feature_cols if not _is_gold_derived(c)]
+    if macro_cols:
+        corr_target = res["model_df"][macro_cols + ["next_logret"]].corr()
+        top_cols = (
+            corr_target["next_logret"].abs().sort_values(ascending=False).head(12).index
+        )
+        corr = res["model_df"][list(top_cols)].corr()
+        heat = px.imshow(
+            corr,
+            text_auto=".2f",
+            aspect="auto",
+            template=PLOT_TEMPLATE,
+            color_continuous_scale="RdBu",
+            zmin=-1,
+            zmax=1,
+            title="Correlation heatmap (top drivers)",
+        )
+        heat.update_layout(height=520, margin=dict(l=10, r=10, t=50, b=10))
+        st.plotly_chart(heat)
+    else:
+        st.info("No price drivers available in this feature set.")
+
+
+# --------------------------------------------------------------------------- #
+# Data
+# --------------------------------------------------------------------------- #
+with tabs[4]:
+    st.subheader("Cleaned dataset (most recent rows)")
+    st.dataframe(clean_df.tail(100), hide_index=True, width="stretch")
+
+    c1, c2 = st.columns(2)
+    c1.download_button(
+        "Download cleaned dataset (CSV)",
+        clean_df.to_csv(index=False).encode("utf-8"),
+        file_name="gold_clean.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    pred_export = pd.DataFrame(
+        {
+            "actual_next_close": res["actual_price_test"],
+            "predicted_next_close": selected_res["preds"],
+        }
+    )
+    if res["test_dates"] is not None:
+        pred_export.insert(0, "date", res["test_dates"].values)
+    c2.download_button(
+        "Download test predictions (CSV)",
+        pred_export.to_csv(index=False).encode("utf-8"),
+        file_name="gold_test_predictions.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+
+    with st.expander("Column summary"):
+        st.dataframe(clean_df.describe(include="all").transpose(), width="stretch")
+
+st.caption("Built with Streamlit · scikit-learn · Plotly · KaggleHub data")

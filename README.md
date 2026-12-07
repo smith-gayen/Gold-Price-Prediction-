@@ -1,18 +1,22 @@
 # Gold Price Prediction
 
-A Streamlit dashboard that predicts the **next-day gold close** using same-day
-macro/market drivers plus their 1-day lags (no lookahead bias).
+A Streamlit dashboard that forecasts the **next-day gold close** from daily OHLCV
+(open, high, low, close, volume) plus 1-day lags. Models predict the next-day
+**log-return**, then the price is reconstructed as `close * exp(return)`, which
+avoids the trend-extrapolation failure of modelling the price level directly.
 
-- **Data:** [`kavyadhyani/gold-price-drivers-daily-macro-data`](https://www.kaggle.com/datasets/kavyadhyani/gold-price-drivers-daily-macro-data) (`gold_drivers_daily.csv`)
+- **Data:** [`isaaclopgu/gold-historical-data-daily-updated`](https://www.kaggle.com/datasets/isaaclopgu/gold-historical-data-daily-updated) (`Gold_Spot_historical_data.csv`), bundled under `data/`
 - **Models:** Ridge (scaled), Random Forest, Gradient Boosting
 - **Best model:** selected automatically by lowest RMSE on a chronological 80/20 split
+- **Honest evaluation:** compared against a naive persistence baseline, with MAE, return R² and directional accuracy reported
 
 ## Project structure
 
 ```
-app.py                 # Streamlit app (main entry point)
-requirements.txt       # Python dependencies
-.streamlit/config.toml # UI theme / server config
+app.py                        # Streamlit app (main entry point)
+requirements.txt              # Python dependencies
+.streamlit/config.toml        # UI theme / server config
+data/Gold_Spot_historical_data.csv
 ```
 
 ## Run locally
@@ -22,9 +26,9 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The dataset is downloaded automatically via `kagglehub` on first run (public
-dataset, no credentials needed). You can also upload `gold_drivers_daily.csv`
-from the sidebar to run fully offline.
+The bundled CSV in `data/` is used first. If it is missing, the app downloads the
+dataset via `kagglehub` (public dataset, no credentials needed) or you can upload
+a CSV from the sidebar.
 
 ## Deploy on Streamlit Community Cloud
 
@@ -33,6 +37,4 @@ from the sidebar to run fully offline.
 3. Choose the repo/branch and set **Main file path** to `app.py`.
 4. Click **Deploy**. Dependencies install from `requirements.txt`.
 
-> If the Kaggle download is blocked in your environment, upload the CSV from the
-> sidebar, or commit `gold_drivers_daily.csv` next to `app.py` and it will be
-> picked up automatically.
+> The bundled dataset means the app works even if Kaggle is unreachable at runtime.
