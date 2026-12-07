@@ -10,6 +10,11 @@ trend-extrapolation failure of modelling the price level directly.
 (INR per 10 grams, updated through 2026). A bundled copy lives at
 `data/Gold_Price.csv`.
 
+**Display currency:** a sidebar toggle switches between **USD per troy ounce**
+(default) and **INR per 10 grams**. USD values are converted from the INR
+dataset using a live USD→INR rate (cached 6h, with an offline fallback), and the
+rate used is shown in the sidebar.
+
 - **Models:** Ridge (scaled), Random Forest, Gradient Boosting
 - **Best model:** selected automatically by lowest RMSE on a chronological 80/20 split
 - **Honest evaluation:** compared against a naive persistence baseline, with MAE, return R² and directional accuracy reported

@@ -39,6 +39,11 @@ DRIVER_LABELS = {
     "Volume": "Volume",
 }
 
+# Dataset is quoted in INR per 10 grams; 1 troy ounce = 31.1034768 grams.
+DATASET_GRAMS = 10.0
+TROY_OUNCE_GRAMS = 31.1034768
+FALLBACK_USD_INR = 88.0
+
 SOURCE = {
     "handle": "nisargchodavadiya/daily-gold-price-20152021-time-series",
     "file": "Gold_Price.csv",
@@ -102,6 +107,38 @@ def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
     if "Close" not in df.columns and "Price" in df.columns:
         df = df.rename(columns={"Price": "Close"})
     return df
+
+
+@st.cache_data(ttl=21_600, show_spinner=False)
+def _usd_inr_rate() -> tuple[float, str]:
+    """Live USD->INR rate (cached 6h) with an offline fallback."""
+    try:
+        import json
+        import urllib.request
+
+        request = urllib.request.Request(
+            "https://open.er-api.com/v6/latest/USD",
+            headers={"User-Agent": "gold-price-dashboard"},
+        )
+        with urllib.request.urlopen(request, timeout=6) as response:
+            payload = json.load(response)
+        rate = float(payload["rates"]["INR"])
+        if rate > 0:
+            return rate, "live"
+    except Exception:  # noqa: BLE001
+        pass
+    return FALLBACK_USD_INR, "approx. (offline)"
+
+
+def _convert_prices(df: pd.DataFrame, factor: float) -> pd.DataFrame:
+    """Scale OHLC price columns by ``factor`` (1.0 leaves them unchanged)."""
+    if factor == 1.0:
+        return df
+    out = df.copy()
+    for col in ("Open", "High", "Low", "Close", "Price"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce") * factor
+    return out
 
 
 def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
@@ -290,8 +327,23 @@ def _macro_driver_candidates(res: dict) -> list[str]:
 # Sidebar
 # --------------------------------------------------------------------------- #
 st.sidebar.title("Configuration")
-CURRENCY = SOURCE["symbol"]
-UNIT = SOURCE["unit"]
+_currency = st.sidebar.radio(
+    "Display currency",
+    ["USD ($)", "INR (₹)"],
+    index=0,
+    help="Dataset is quoted in INR per 10 g. USD values are converted to USD per "
+    "troy ounce using a live USD→INR exchange rate.",
+)
+if _currency.startswith("USD"):
+    _usd_inr, _fx_source = _usd_inr_rate()
+    DISPLAY_FACTOR = TROY_OUNCE_GRAMS / DATASET_GRAMS / _usd_inr
+    CURRENCY = "$"
+    UNIT = "USD per troy ounce"
+else:
+    _usd_inr = None
+    DISPLAY_FACTOR = 1.0
+    CURRENCY = "₹"
+    UNIT = "INR per 10 grams"
 MAE_COL = f"MAE ({CURRENCY})"
 RMSE_COL = f"RMSE ({CURRENCY})"
 
@@ -312,6 +364,8 @@ except Exception as exc:  # noqa: BLE001
     if st.button("Retry loading data"):
         st.rerun()
     st.stop()
+
+raw_df = _convert_prices(raw_df, DISPLAY_FACTOR)
 
 if raw_df.empty:
     st.error("The dataset is empty. Upload a CSV with a 'Date' and 'Close' column.")
@@ -346,6 +400,8 @@ selected_res = res["results"][selected]
 st.sidebar.divider()
 st.sidebar.caption(f"Data source: {source}")
 st.sidebar.caption(f"Units: {UNIT}")
+if _usd_inr is not None:
+    st.sidebar.caption(f"FX: 1 USD = ₹{_usd_inr:,.2f} ({_fx_source})")
 st.sidebar.caption(
     f"{res['n_rows']:,} rows · {res['n_features']} features · "
     f"best: {res['best_name']}"
