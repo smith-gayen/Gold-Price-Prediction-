@@ -5,12 +5,9 @@ forecast the next-day log-return from daily OHLCV plus 1-day lags, then the
 price is reconstructed as close * exp(predicted_return). This avoids the trend
 extrapolation failure that price-level targets cause for tree models.
 
-Two selectable, separately-modelled sources (different currencies/units):
-  - isaaclopgu/gold-historical-data-daily-updated  (USD/oz)
-  - nisargchodavadiya/daily-gold-price-20152021-time-series  (INR/10g)
-
-Bundled copies live under data/ for reliable deploys; falls back to KaggleHub
-or a sidebar upload.
+Dataset: nisargchodavadiya/daily-gold-price-20152021-time-series (INR per 10g,
+updated through 2026). A bundled copy lives under data/ for reliable deploys;
+falls back to KaggleHub or a sidebar upload.
 """
 
 from __future__ import annotations
@@ -42,19 +39,11 @@ DRIVER_LABELS = {
     "Volume": "Volume",
 }
 
-SOURCES = {
-    "Gold spot — USD/oz (isaaclopgu)": {
-        "handle": "isaaclopgu/gold-historical-data-daily-updated",
-        "file": "Gold_Spot_historical_data.csv",
-        "symbol": "$",
-        "unit": "USD per troy ounce",
-    },
-    "Gold price — INR/10g (nisarg)": {
-        "handle": "nisargchodavadiya/daily-gold-price-20152021-time-series",
-        "file": "Gold_Price.csv",
-        "symbol": "₹",
-        "unit": "INR per 10 grams",
-    },
+SOURCE = {
+    "handle": "nisargchodavadiya/daily-gold-price-20152021-time-series",
+    "file": "Gold_Price.csv",
+    "symbol": "₹",
+    "unit": "INR per 10 grams",
 }
 
 
@@ -115,40 +104,16 @@ def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def load_raw_data(uploaded, source_key: str) -> tuple[pd.DataFrame, str]:
+def load_raw_data(uploaded) -> tuple[pd.DataFrame, str]:
     if uploaded is not None:
         return _normalize_schema(pd.read_csv(uploaded)), "uploaded file"
-    cfg = SOURCES[source_key]
-    local = _local_csv(cfg["file"])
+    local = _local_csv(SOURCE["file"])
     if local is not None:
         return _normalize_schema(pd.read_csv(local)), f"bundled ({local.name})"
     return (
-        _normalize_schema(pd.read_csv(_download_csv(cfg["handle"], cfg["file"]))),
+        _normalize_schema(pd.read_csv(_download_csv(SOURCE["handle"], SOURCE["file"]))),
         "Kaggle Hub",
     )
-
-
-@st.cache_data(show_spinner=False)
-def _default_source_index() -> int:
-    """Default to the bundled source with the most recent observation."""
-    keys = list(SOURCES)
-    latest: dict[str, pd.Timestamp] = {}
-    for key in keys:
-        path = _local_csv(SOURCES[key]["file"])
-        if path is None:
-            continue
-        try:
-            frame = pd.read_csv(path, usecols=lambda c: "date" in c.lower())
-            dcol = frame.columns[0]
-            parsed = pd.to_datetime(frame[dcol], errors="coerce", utc=True)
-            latest_date = parsed.max()
-            if pd.notna(latest_date):
-                latest[key] = latest_date
-        except Exception:  # noqa: BLE001
-            continue
-    if not latest:
-        return 0
-    return keys.index(max(latest, key=latest.get))
 
 
 # --------------------------------------------------------------------------- #
@@ -325,16 +290,8 @@ def _macro_driver_candidates(res: dict) -> list[str]:
 # Sidebar
 # --------------------------------------------------------------------------- #
 st.sidebar.title("Configuration")
-source_key = st.sidebar.radio(
-    "Data source",
-    list(SOURCES),
-    index=_default_source_index(),
-    help="Each source is a different market/currency and is modelled separately. "
-    "Defaults to the most recently updated bundled source.",
-)
-cfg = SOURCES[source_key]
-CURRENCY = cfg["symbol"]
-UNIT = cfg["unit"]
+CURRENCY = SOURCE["symbol"]
+UNIT = SOURCE["unit"]
 MAE_COL = f"MAE ({CURRENCY})"
 RMSE_COL = f"RMSE ({CURRENCY})"
 
@@ -342,11 +299,11 @@ RMSE_COL = f"RMSE ({CURRENCY})"
 def _money(x: float) -> str:
     return f"{CURRENCY}{x:,.2f}"
 uploaded = st.sidebar.file_uploader(
-    f"Upload a CSV (optional) — replaces {cfg['file']}", type=["csv"]
+    f"Upload a CSV (optional) — replaces {SOURCE['file']}", type=["csv"]
 )
 
 try:
-    raw_df, source = load_raw_data(uploaded, source_key)
+    raw_df, source = load_raw_data(uploaded)
 except Exception as exc:  # noqa: BLE001
     st.error(
         "Could not load the dataset. Upload the CSV from the sidebar, or check "
